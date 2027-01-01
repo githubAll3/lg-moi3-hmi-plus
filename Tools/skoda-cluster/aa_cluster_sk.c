@@ -193,7 +193,7 @@ static int enabled(void){
 static u64 now_ns(void);
 static int log_wanted(const char *b){
     static const char *const k[] = { "ing Response", "CHANGE_", "BYEBYE", "UNRECOVERABLE", "atal error", "raming error", "read err", "Error when reading",
-                                     "imeout", "DISCONNECT", "disconnect", "SOCKET_ERROR", "SSL_", "shutdown client", "crashed" };
+                                     "imeout", "DISCONNECT", "disconnect", "nexpected", "SOCKET_ERROR", "SSL_", "shutdown client", "crashed" };
     for (unsigned i = 0; i < sizeof k / sizeof *k; i++) if (strstr(b, k[i])) return 1;
     return 0;
 }
@@ -238,7 +238,8 @@ static struct {
     void (*vs_focus)(void *, int, int);
     void (*ack)(void *, int, u32);
     int (*parse)(void *, const void *, int);
-    void (*queue)(void *, u8, void *, u64);
+    int (*queue)(void *, u8, void *, u64);          /* MessageRouter::queueOutgoing */
+    void (*unexp)(void *, u8);                      /* MessageRouter::sendUnexpectedMessage */
     void (*c_media)(void *), (*m_media)(void *, const void *), (*d_media)(void *);
     void (*c_vcfg)(void *), (*m_vcfg)(void *, const void *), (*d_vcfg)(void *);
     void (*c_insrc)(void *), (*m_insrc)(void *, const void *), (*d_insrc)(void *);
@@ -262,7 +263,7 @@ static int resolve_all(void){
     R(vs_focus, "_ZN9VideoSink13setVideoFocusEib");
     R(ack, "_ZN13MediaSinkBase9ackFramesEij");
     R(parse, "_ZN6google8protobuf11MessageLite14ParseFromArrayEPKvi");
-    R(queue, "_ZN13MessageRouter13queueOutgoingEhPvm");
+    R(queue, "_ZN13MessageRouter13queueOutgoingEhPvm"); R(unexp, "_ZN13MessageRouter21sendUnexpectedMessageEh");
     R(c_media, "_ZN16MediaSinkServiceC1Ev"); R(m_media, "_ZN16MediaSinkService9MergeFromERKS_"); R(d_media, "_ZN16MediaSinkServiceD1Ev");
     R(c_vcfg, "_ZN18VideoConfigurationC1Ev"); R(m_vcfg, "_ZN18VideoConfiguration9MergeFromERKS_"); R(d_vcfg, "_ZN18VideoConfigurationD1Ev");
     R(c_insrc, "_ZN18InputSourceServiceC1Ev"); R(m_insrc, "_ZN18InputSourceService9MergeFromERKS_"); R(d_insrc, "_ZN18InputSourceServiceD1Ev");
@@ -721,6 +722,12 @@ static int cb_stop(void *self, int session){ (void)self; (void)session;
 static int cb_config(void *self, int index){ (void)self; return index == 0 ? 0 : -8; }
 static int cb_focus(void *self, const void *request){ S.vs_focus(self, (int)U32(request, 0x28), 0); return 1; }
 
+/* What is announced to the phone.  After every two sessions in a row that break off within a minute without a goodbye the next,
+ * plainer offer is made; it then stays until the unit restarts. */
+enum { OFFER_FULL, OFFER_TURN_CARD, OFFER_NO_UI, OFFER_15 };
+static const char *const OFFER[] = { "4.3, phone turn card hidden", "4.3, phone turn card left on", "4.3 without screen layout", "1.5" };
+static struct { int strikes, offer, modern; u64 unexpected; } V;
+
 /* Discovery tagging: cluster display type/id on our service, main display on stock ones. */
 static void tag_service(void *resp, u32 id, int cluster){
     DBG("tag_service id=%u cluster=%d", id, cluster);
@@ -738,8 +745,10 @@ static void tag_service(void *resp, u32 id, int cluster){
                 if (cfgs && n <= 8) for (u32 j = 0; j < n; j++) {
                     /* UiConfig: 120+120 px borders of the coded frame; hide the phone's own turn card (element 5) */
                     const u8 ui[] = { 0x5a, 0x08, 0x0a, 0x04, 0x08, 0x78, 0x10, 0x78, 0x28, 0x05 };
-                    u8 w[sizeof ui]; memcpy(w, ui, sizeof ui); w[1] = sizeof ui - 2;
-                    merge_fragment(PTR(cfgs, 8 + (u64)j * 8), w, sizeof ui, S.c_vcfg, S.m_vcfg, S.d_vcfg);
+                    u8 w[sizeof ui]; int z = V.offer == OFFER_FULL ? sizeof ui : sizeof ui - 2;
+                    if (V.offer >= OFFER_NO_UI) break;
+                    memcpy(w, ui, sizeof ui); w[1] = (u8)(z - 2);
+                    merge_fragment(PTR(cfgs, 8 + (u64)j * 8), w, z, S.c_vcfg, S.m_vcfg, S.d_vcfg);
                 }
             }
         }
@@ -813,7 +822,21 @@ static void hook_populate(void *router, void *resp){
     }
     phase("registered");
 }
-static struct { u64 rx, pong, nav; int ch, type; } RX;
+static struct { u64 rx, pong, nav, start; int ch, type, bye; } RX;
+/* Last control traffic of the session, dumped when it ends: direction, channel, type, size, age.  No contents. */
+static struct { u64 t; u32 n; u16 type; u8 ch, out; } TR[96]; static volatile unsigned TRN;
+static void trace_msg(int out, u8 ch, int type, u64 n){
+    if (type < 0 || (type <= 1 && ch) || type == 0x8004 || (out && type == 0x8003)) return;                                            /* media data, acks, sensor batches */
+    unsigned i = __atomic_fetch_add(&TRN, 1, __ATOMIC_RELAXED) % 96; TR[i].t = now_ns(); TR[i].n = (u32)n; TR[i].type = (u16)type; TR[i].ch = ch; TR[i].out = (u8)out;
+}
+static void trace_dump(void){
+    u64 t = now_ns(); unsigned e = TRN, b = e > 96 ? e - 96 : 0; char l[220]; int n = 0;
+    for (unsigned i = b; i < e; i++) {
+        n += snprintf(l + n, sizeof l - (size_t)n, " %c%u:%x/%u@%lld", TR[i % 96].out ? '>' : '<', TR[i % 96].ch, TR[i % 96].type, TR[i % 96].n, -(long long)((t - TR[i % 96].t) / 1000000ull));
+        if (n > 130 || i + 1 == e) { ev("last messages:%s", l); n = 0; }
+    }
+    TRN = 0;
+}
 static void nav_seen_reset(void);
 static void hook_shutdown(void *router){
     void **slots = (void **)((u8 *)router + 0x100);
@@ -823,6 +846,11 @@ static void hook_shutdown(void *router){
 #define AGO(x) (x ? (long)((t - x) / 1000000ull) : -1L)
       ev("router shutdown (frames %llu; ms since last: message %ld, ping reply %ld, navigation %ld)", (unsigned long long)G.frames, AGO(RX.rx), AGO(RX.pong), AGO(RX.nav));
 #undef AGO
+      if (V.unexpected) ev("unknown messages not answered: %llu", (unsigned long long)V.unexpected);
+      trace_dump();
+      if (G.session && RX.start) { if (!RX.bye && t - RX.start < 60000000000ull) V.strikes++; else V.strikes = 0; }
+      if (V.strikes >= 2 && V.offer < OFFER_15) { V.strikes = 0; V.offer++; ev("two short sessions in a row, next offer: %s", OFFER[V.offer]); }
+      V.unexpected = 0; V.modern = 0;
       memset(&RX, 0, sizeof RX); nav_seen_reset(); }
     G.session = 0; K.st = 0; K.want = 0; live_session(0); pthread_mutex_lock(&Q.mu); Q.video_ep = 0; Q.need_idr = 1; pthread_mutex_unlock(&Q.mu);
     S.shut(router); phase("idle");
@@ -834,8 +862,19 @@ static void hook_shutdown(void *router){
  * stock frame is rewritten; everything else passes through. */
 static int hook_qou(void *router, u8 ch, void *data, u64 len){
     static const u8 stock[6] = {0, 1, 0, 1, 0, 5}, newer[6] = {0, 1, 0, 4, 0, 3};
-    if (len == 6 && data && !memcmp(data, stock, 6) && enabled()) { memcpy(data, newer, 6); G.ver_bump++; }
+    if (len == 6 && data && !memcmp(data, stock, 6) && enabled()) { V.modern = V.offer != OFFER_15; ev("offer: %s", OFFER[V.offer]); if (V.modern) { memcpy(data, newer, 6); G.ver_bump++; } }
     return S.qou(router, ch, data, len);
+}
+
+/* A 4.3 phone may send messages the stock 1.5 receiver does not know.  The stock reply "unexpected message" (255) makes the
+ * phone give up the whole connection, so such messages are only noted. */
+static void hook_unexpected(void *router, u8 ch){
+    if (!V.modern) { S.unexp(router, ch); return; }
+    if (V.unexpected++ < 12) ev("unknown message ch %d type 0x%x: not answered", ch, RX.type);
+}
+static int hook_queue(void *router, u8 ch, void *data, u64 len){
+    if (data && len >= 2) trace_msg(1, ch, ((u8 *)data)[0] << 8 | ((u8 *)data)[1], len);
+    return S.queue(router, ch, data, len);
 }
 
 /* Receive path of every channel: log the end-of-session messages, then run the keyframe state machine. */
@@ -843,11 +882,12 @@ static int hook_route(void *router, u8 ch, const void *sp){
     const u8 *p; u64 n, t = now_ns(); int type = -1;
     if (!iobuf_view(sp, 0, &p, &n) && n >= 2) type = p[0] << 8 | p[1];
     if (RX.rx && t - RX.rx > 1500000000ull) ev("receive gap %llu ms after ch %d type 0x%x", (unsigned long long)((t - RX.rx) / 1000000ull), RX.ch, RX.type);
-    RX.rx = t; RX.ch = ch; RX.type = type;
+    RX.rx = t; RX.ch = ch; RX.type = type; if (!RX.start && G.session) RX.start = t; trace_msg(0, ch, type, type < 0 ? 0 : n);
     if (ch == 0 && type == 12) RX.pong = t;
     if (type == 0x8006 || type == 0x8007) RX.nav = t;
-    if (ch == 0 && !iobuf_view(sp, 0, &p, &n) && n >= 2 && p[0] == 0 && (p[1] == 15 || p[1] == 16))
-        ev("%s from the phone, payload %02x %02x", p[1] == 15 ? "ByeByeRequest" : "ByeByeResponse", n > 2 ? p[2] : 0, n > 3 ? p[3] : 0);
+    if (ch == 0 && !iobuf_view(sp, 0, &p, &n) && n >= 2 && p[0] == 0 && (p[1] == 15 || p[1] == 16)) {
+        RX.bye = 1;
+        ev("%s from the phone, payload %02x %02x", p[1] == 15 ? "ByeByeRequest" : "ByeByeResponse", n > 2 ? p[2] : 0, n > 3 ? p[3] : 0); }
     int r = S.route(router, ch, sp);
     u64 dt = now_ns() - t; if (dt > 500000000ull) ev("handler ch %d type 0x%x took %llu ms", ch, type, (unsigned long long)(dt / 1000000ull));
     key_tick();
@@ -898,6 +938,8 @@ static int install(void){
         { "_ZN13MessageRouter24queueOutgoingUnencryptedEhPvm", (void *)S.qou, (void *)hook_qou, 0, 0 },
         { "_ZN13MessageRouter12routeMessageEhRK10shared_ptrI8IoBufferE", (void *)S.route, (void *)hook_route, 0, 0 },
         { "_ZN13MessageRouter18unrecoverableErrorE13MessageStatus", (void *)S.fatal, (void *)hook_fatal, 0, 0 },
+        { "_ZN13MessageRouter21sendUnexpectedMessageEh", (void *)S.unexp, (void *)hook_unexpected, 0, 0 },
+        { "_ZN13MessageRouter13queueOutgoingEhPvm", (void *)S.queue, (void *)hook_queue, 0, 0 },
         { 0, (void *)S.nav_route, (void *)hook_nav_route, 0, 0 } };              /* vtable slot */
     enum { N = sizeof h / sizeof *h };
     for (int i = 0; i < N; i++) {
@@ -926,6 +968,10 @@ int sk_aa_test_route(void *r, u8 ch, const void *sp, int (*stock)(void *, u8, co
 int sk_aa_test_armed(void){ return G.armed; }
 int sk_aa_test_qou(void *r, u8 ch, void *d, u64 n, int (*rec)(void *, u8, void *, u64)){ S.qou = rec; return hook_qou(r, ch, d, n); }
 unsigned sk_aa_test_vbump(void){ return G.ver_bump; }
+void sk_aa_test_offer(int o){ V.offer = o; }
+void sk_aa_test_shutdown(void *r, void (*stock)(void *)){ S.shut = stock; G.session = 1; if (!RX.start) RX.start = now_ns(); hook_shutdown(r); }
+int sk_aa_test_get_offer(void){ return V.offer; }
+void sk_aa_test_unexp(void *r, void (*stock)(void *, u8), int modern){ S.unexp = stock; V.modern = modern; hook_unexpected(r, 9); }
 void sk_aa_test_populate(void *router, void *resp){
     void **slot; if (find_plt("_ZN13MessageRouter32populateServiceDiscoveryResponseEP24ServiceDiscoveryResponse", &slot)) return;
     ((void (*)(void *, void *))*slot)(router, resp);
