@@ -73,7 +73,8 @@ def wlan_state(p):
     if raw[:7]!=b'191128\0':return dict(error='wlanmgr state not ready')
     drv=p.read(DRIVER,544)
     country=re.sub('[^A-Z]','',drv[140:142].decode('ascii','replace'))
-    return dict(check='off' if signed(raw,125) else 'on',driver_country=country or '-',driver_bands=number(drv,504),driver_up=signed(drv,508),
+    region=re.sub('[^A-Z]','',raw[0x44f:0x451].decode('ascii','replace'))
+    return dict(region=region or '-',check='off' if signed(raw,125) else 'on',driver_country=country or '-',driver_bands=number(drv,504),driver_up=signed(drv,508),
                 mode=number(drv,8),ap_on=signed(raw,16),coding_ready='%x'%struct.unpack('<Q',raw[408:416])[0],
                 c_wlan=signed(raw,384),c_5ghz=signed(raw,385),c_ap2=signed(raw,388),c_ap5=signed(raw,389),
                 prod=signed(raw,400),prod_off=signed(raw,401),gem_ap2=signed(raw,1222),gem_ap5=signed(raw,1223),
